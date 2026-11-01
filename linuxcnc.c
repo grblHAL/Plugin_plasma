@@ -4,7 +4,7 @@
 
   Part of grblHAL
 
-  Copyright (c) 2025 Terje Io
+  Copyright (c) 2025 - 2026 Terje Io
 
   grblHAL is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -33,13 +33,70 @@
 
 #include "grbl/vfs.h"
 #include "grbl/strutils.h"
+#include "grbl/task.h"
+
+static const char mfile[] = "/linuxcnc/material.cfg";
+static const char params[] = "PIERCE_HEIGHT,PIERCE_DELAY,CUT_SPEED,CUT_HEIGHT,CUT_VOLTS,PAUSE_AT_END,PUDDLE_JUMP_HEIGHT,PUDDLE_JUMP_DELAY,KERF_WIDTH,CUT_AMPS,GAS_PRESSURE,CUT_MODE,-,NAME,THC";
 
 static on_vfs_mount_ptr on_vfs_mount;
 
-static void load_tools (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
+static void write_value (uint_fast8_t idx, char *value, vfs_file_t *file)
+{
+    char buf[30];
+
+    vfs_puts(strgetentry(buf, params, idx, ','), file);
+    vfs_puts(" = ", file);
+    vfs_puts(value, file);
+    vfs_puts(ASCII_EOL, file);
+}
+
+static bool save_material (material_t *material, void *data)
+{
+    vfs_file_t *file = data;
+
+    if(material->id >= 0 && material->id < PLASMA_TMP_MATERIAL_ID_START) {
+
+        vfs_puts("[PLASMA_MATERIAL_NUMBER_", file);
+        vfs_puts(uitoa(material->id), file);
+        vfs_puts("]" ASCII_EOL, file);
+
+        write_value(PLASMA_MATERIAL_NAME, material->name, file);
+
+        if(material->param.thc_enabled)
+            write_value(PLASMA_THC_ENABLE, uitoa(material->param.thc_enabled), file);
+
+        uint_fast8_t idx;
+
+        for(idx = 0; idx < sizeof_field(material_t, param.values) / sizeof(float); idx++) {
+            if(!isnanf(material->param.values[idx]))
+                write_value(idx, trim_float(ftoa(material->param.values[idx], 3)), file);
+        }
+
+        vfs_puts(ASCII_EOL, file);
+    }
+
+    return false;
+}
+
+static bool save_materials (void)
+{
+    vfs_stat_t st;
+    vfs_file_t *file = NULL;
+
+    if(vfs_stat(mfile, &st) != 0)
+        return false;
+
+    if(!st.st_mode.read_only && (file = vfs_open(mfile, "w"))) {
+        plasma_enumerate_materials(save_material, file);
+        vfs_close(file);
+    }
+
+    return !!file;
+}
+
+static bool load_materials (void /*const char *path*/)
 {
     // NOTE: must match layout of material_t
-    static const char params[] = "PIERCE_HEIGHT,PIERCE_DELAY,CUT_SPEED,CUT_HEIGHT,CUT_VOLTS,PAUSE_AT_END,PUDDLE_JUMP_HEIGHT,PUDDLE_JUMP_DELAY,KERF_WIDTH,CUT_AMPS,GAS_PRESSURE,CUT_MODE,-,NAME,THC";
 
     char c, *eq, buf[100];
     uint_fast8_t idx = 0;
@@ -48,7 +105,9 @@ static void load_tools (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
 
     material_t material;
 
-    if((file = vfs_open("/linuxcnc/material.cfg", "r"))) {
+    if((file = vfs_open(mfile, "r"))) {
+
+        plasma_materials_clear();
 
         while(vfs_read(&c, 1, 1, file) == 1) {
 
@@ -72,10 +131,12 @@ static void load_tools (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
                             uint_fast8_t cc = 1;
                             if((status = read_uint(eq, &cc, &id)) == Status_OK) {
                                 material.id = (int32_t)id;
-                                material.thc_status = true; //?
+                                material.opts.flags = 0;
+//??                            material.opts.thc_enabled = On;
+                                material.param.thc_enabled = material.opts.thc_enabled;
                                 *material.name = '\0';
-                                for(idx = 0; idx < sizeof(material.params) / sizeof(float); idx++)
-                                    material.params[idx] = NAN;
+                                for(idx = 0; idx < sizeof_field(material_t, param.values) / sizeof(float); idx++)
+                                    material.param.values[idx] = NAN;
                             }
                         }
                     }
@@ -96,19 +157,24 @@ static void load_tools (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
                             status = Status_GcodeUnsupportedCommand;
                             break;
 
-                        case 13:
+                        case PLASMA_MATERIAL_NUMBER:
+                            // read out of the header
+                            break;
+
+                        case PLASMA_MATERIAL_NAME:
                             strncpy(material.name, eq, sizeof(material.name) - 1);
                             material.name[sizeof(material.name) - 1] = '\0';
                             break;
 
-                        case 14:
-                            material.thc_status = *eq != '0';
+                        case PLASMA_THC_ENABLE:
+                            material.opts.thc_enabled = On;
+                            material.param.thc_enabled = *eq != '0';
                             break;
 
                         default:
                             {
                                 uint_fast8_t cc = 0;
-                                if(!read_float(eq, &cc, &material.params[p]))
+                                if(!read_float(eq, &cc, &material.param.values[p]))
                                     status = Status_BadNumberFormat;
                             }
                             break;
@@ -125,14 +191,32 @@ static void load_tools (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
         vfs_close(file);
     }
 
+    return status == Status_OK;
+}
+
+static void try_load_materials (void *data)
+{
+    vfs_stat_t st;
+
+    if(vfs_stat(mfile, &st) == 0 && plasma_register_material_handler(load_materials, save_materials))
+        load_materials();
+}
+
+static void onMount (const char *path, const vfs_t *fs, vfs_st_mode_t mode)
+{
     if(on_vfs_mount)
         on_vfs_mount(path, fs, mode);
+
+    if(sys.driver_started)
+        try_load_materials(NULL);
+    else
+        task_run_on_startup(try_load_materials, NULL);
 }
 
 void linuxcnc_init (void)
 {
     on_vfs_mount = vfs.on_mount;
-    vfs.on_mount = load_tools;
+    vfs.on_mount = onMount;
 }
 
 #endif // PLASMA_ENABLE

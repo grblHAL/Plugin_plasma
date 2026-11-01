@@ -50,7 +50,6 @@ extern void linuxcnc_init (void);
 extern void sheetcam_init (void);
 
 #define THC_SAMPLE_AVG                  5
-#define PLASMA_TMP_MATERIAL_ID_START    1000000
 // Digital ports
 #define PLASMA_THC_DISABLE_PORT         2 // output
 #define PLASMA_TORCH_DISABLE_PORT       3 // output
@@ -70,35 +69,16 @@ typedef enum {
     THC_Down
 } plasma_thc_t;
 
-// float params union variables must be in the same order as in material_t.
-typedef struct {
-    int32_t id;
-    bool thc_disabled;
-    bool arc_ok_ignore;
-    plasma_thc_t thc;
-    float feed_factor;
-    union {
-        float params[8];
-        struct {
-            float pierce_height;
-            float pierce_delay;
-            float feed_rate;
-            float cut_height;
-            float cut_voltage;
-            float pause_at_end;
-            float jump_height;
-            float jump_delay;
-        };
-    };
-} plasma_job_t;
-
 typedef union {
     uint8_t flags;
     struct {
         uint8_t virtual_ports :1,
                 sync_pos      :1,
                 onoffmode     :1,
-                unassigned    :5;
+                push_report   :1,
+                extra_params  :1,
+                no_arc_monitor   :1,
+                unassigned    :2;
     };
 } thc_options_t;
 
@@ -151,6 +131,7 @@ typedef union {
 } thc_signals_t;
 
 static void state_idle (void);
+static void state_wait (void);
 static void state_thc_pid (void);
 static void state_pid_vad_lock (void);
 static void state_thc_updown (void);
@@ -178,8 +159,19 @@ static plasma_mode_t mode = Plasma_ModeOff;
 static xbar_t arc_ok, cutter_down, cutter_up, parc_voltage;
 static io_port_cfg_t a_in, d_in;
 static uint32_t material_id = PLASMA_TMP_MATERIAL_ID_START;
-static material_t *materials = NULL, tmp_material = { .id = -1 };
-static plasma_job_t job = {};
+static material_t *materials = NULL;
+static struct {
+    int32_t id;
+    spindle_ptrs_t *spindle;
+    bool thc_disabled;
+    bool arc_ok_ignore;
+    bool no_arc_monitor;
+    plasma_thc_t thc;
+    float feed_factor;
+    plasma_params_t param;
+    uint32_t pierce_count;
+    uint32_t pierce_total;
+} job = {};
 
 static settings_changed_ptr on_settings_changed;
 static driver_reset_ptr driver_reset = NULL;
@@ -192,9 +184,10 @@ static on_spindle_selected_ptr on_spindle_selected;
 static on_execute_realtime_ptr on_execute_realtime = NULL;
 static on_realtime_report_ptr on_realtime_report = NULL;
 static on_gcode_message_ptr on_gcode_comment;
+static on_program_completed_ptr on_program_completed;
 static user_mcode_ptrs_t user_mcode;
 
-static const char params[] = "ph,pd,fr,ch,cv,pe,jh,jd,kw,ca,gp,cm,nu,na,th"; // NOTE: must match layout of material_t
+static const char params[] = "ph=,pd=,fr=,ch=,cv=,pe=,jh=,jd=,kw=,ca=,gp=,cm=,nu=,na=,th="; // NOTE: must match layout of material_t
 
 // --- Virtual ports start
 
@@ -255,7 +248,7 @@ static void enum_trap (xbar_t *pin, void *data)
         ((pin_stat_t *)data)->pin_info(pin, ((pin_stat_t *)data)->data);
         ((pin_stat_t *)data)->pin_id = max(((pin_stat_t *)data)->pin_id, pin->id);
 
-     } else if(pin->group == PinGroup_AuxOutput || pin->group == PinGroup_AuxOutputAnalog) {
+    } else if(pin->description && (pin->group == PinGroup_AuxOutput || pin->group == PinGroup_AuxOutputAnalog)) {
 
         if(!strcmp(pin->description, "P0"))
             ((pin_stat_t *)data)->aux_dout0 = true;
@@ -390,7 +383,7 @@ static void digital_out (uint8_t portnum, bool on)
         job.thc_disabled = on;
         if(thc.arc_ok && mode != Plasma_ModeArcOK) {
             if(!(thc.enabled = !job.thc_disabled))
-                stateHandler = state_arc_monitor;
+                stateHandler = job.no_arc_monitor ? state_wait : state_arc_monitor;
             else
                 stateHandler = updown_enabled ? state_updown_vad_lock : state_pid_vad_lock;
         }
@@ -485,42 +478,72 @@ static void add_virtual_ports (void *data)
 
 // --- Materials handling start
 
+static struct {
+    plasma_load_materials_ptr load;
+    plasma_save_materials_ptr save;
+} material_handler = {0};
+
+// - Named parameters
+
+static float _cut_feed_rate (void)
+{
+    return isnanf(job.param.feed_rate) ? 0.0f : job.param.feed_rate;
+}
+
+static float _kerf_width (void)
+{
+    return isnanf(job.param.kerf_width) ? 0.0f : job.param.kerf_width;
+}
+
+// -
+
+static void report_material_selected (material_t *material)
+{
+    if(plasma.option.push_report) {
+        hal.stream.write(material ? "[MSEL:" : "[MSEL:-");
+        hal.stream.write(uitoa(material ? material->id : 1));
+        hal.stream.write("|");
+        hal.stream.write(material ? (*material->name ? material->name : "No name") : "Default parameters");
+        hal.stream.write("]" ASCII_EOL);
+    } else
+        report_message(material ? (*material->name ? material->name : "No name") : "Default parameters", Message_Info);
+}
+
 static void set_job_params (material_t *material)
 {
     uint_fast8_t idx;
 
     job.id = material ? material->id : -1;
-    job.thc_disabled = (material && !material->thc_status) || plasma.mode == Plasma_ModeOff || plasma.mode == Plasma_ModeArcOK;
+    job.thc_disabled = (material && !material->param.thc_enabled) || plasma.mode == Plasma_ModeOff || plasma.mode == Plasma_ModeArcOK;
+    job.no_arc_monitor = plasma.option.no_arc_monitor;
 
     if(material) {
 
-        for(idx = 0; idx < sizeof(job.params) / sizeof(float); idx++)
-            job.params[idx] = material->params[idx];
+        memcpy(&job.param, &material->param, sizeof(plasma_params_t));
 
-        if(!isnanf(material->cut_mode) && cutter.set_cut_mode)
-            cutter.set_cut_mode((uint16_t)material->cut_mode);
+        if(!isnanf(material->param.cut_mode) && cutter.set_cut_mode)
+            cutter.set_cut_mode((uint16_t)material->param.cut_mode);
 
-        if(!isnanf(material->cut_amps) && cutter.set_current)
-            cutter.set_current(material->cut_amps);
+        if(!isnanf(material->param.cut_amps) && cutter.set_current)
+            cutter.set_current(material->param.cut_amps);
 
-        if(!isnanf(material->gas_pressure) && cutter.set_pressure)
-            cutter.set_pressure(material->gas_pressure);
+        if(!isnanf(material->param.gas_pressure) && cutter.set_pressure)
+            cutter.set_pressure(material->param.gas_pressure);
 
-#if NGC_EXPRESSIONS_ENABLE
-        ngc_named_param_set("_hal[plasmac.cut-feed-rate]", job.feed_rate);
-#endif
+        if(isnanf(job.param.pause_at_end))
+            job.param.pause_at_end = plasma.pause_at_end;
+
     } else {
 
-        for(idx = 0; idx < sizeof(job.params) / sizeof(float); idx++)
-            job.params[idx] = NAN;
+        for(idx = 0; idx < sizeof_field(material_t, param.values) / sizeof(float); idx++)
+            job.param.values[idx] = NAN;
 
-        job.pierce_height = 0.0f; // TODO: add setting for plasma.pierce_height;
-        job.pierce_delay = plasma.pierce_delay;
-        job.pause_at_end = plasma.pause_at_end;
+        job.param.pierce_height = 0.0f; // TODO: add setting for plasma.pierce_height;
+        job.param.pierce_delay = plasma.pierce_delay;
+        job.param.pause_at_end = plasma.pause_at_end;
     }
 
-    if(material && *material->name)
-        report_message(material->name, Message_Info);
+    report_material_selected(material);
 }
 
 static material_t *find_material (uint32_t id)
@@ -574,9 +597,6 @@ bool plasma_enumerate_materials (plasma_enumerate_materials_callback_ptr callbac
     bool ok = false;
     material_t *material = materials;
 
-    if(job.id == tmp_material.id)
-        ok = callback(&tmp_material, data);
-
     if(!ok && material) do {
         ok = callback(material, data);
     } while(!ok && (material = material->next));
@@ -588,11 +608,11 @@ bool plasma_material_is_valid (material_t *material)
 {
     return !(material->id < 0 ||
               material->id >= PLASMA_TMP_MATERIAL_ID_START ||
-               isnanf(material->pierce_height) ||
-                isnanf(material->pierce_delay) ||
-                 isnanf(material->cut_height) ||
-                  isnanf(material->feed_rate) ||
-                   (!isnanf(material->jump_height) && material->jump_height != 0.0f && !(material->jump_height >= 100.0f && material->jump_height <= 200.0f)));
+               isnanf(material->param.pierce_height) ||
+                isnanf(material->param.pierce_delay) ||
+                 isnanf(material->param.cut_height) ||
+                  isnanf(material->param.feed_rate) ||
+                   (!isnanf(material->param.jump_height) && material->param.jump_height != 0.0f && !(material->param.jump_height >= 100.0f && material->param.jump_height <= 200.0f)));
 }
 
 bool plasma_material_add (material_t *material, bool overwrite)
@@ -600,10 +620,12 @@ bool plasma_material_add (material_t *material, bool overwrite)
     material_t *m = find_material(material->id), *next = m ? m->next : NULL;
     bool add = m == NULL;
 
-    if(overwrite || m == NULL) {
-        if(m == NULL)
-            m = malloc(sizeof(material_t));
-        if(m) {
+    if(overwrite || add) {
+
+        if(m && !m->opts.thc_enabled && m->param.thc_enabled != material->param.thc_enabled)
+            m->opts.thc_enabled = On;
+
+        if(m || (m = malloc(sizeof(material_t)))) {
             memcpy(m, material, sizeof(material_t));
             m->next = next;
             if(materials == NULL)
@@ -614,16 +636,49 @@ bool plasma_material_add (material_t *material, bool overwrite)
                     last = last->next;
                 last->next = m;
             }
-        } // else error....
-    }
+        }
+    } else
+        m = NULL;
+
+    return m != NULL;
+}
+
+bool plasma_materials_clear (void)
+{
+    material_t *m, *next;
+
+    if((m = materials)) do {
+        next = m->next;
+        free(m);
+    } while((m = next));
+
+    materials = NULL;
+    material_id = PLASMA_TMP_MATERIAL_ID_START;
+
+    set_job_params(NULL);
 
     return true;
+}
+
+bool plasma_register_material_handler (plasma_load_materials_ptr load, plasma_save_materials_ptr save)
+{
+    bool ok;
+
+    if((ok = material_handler.load == NULL)) {
+        material_handler.load = load;
+        material_handler.save = save;
+    }
+
+    return ok;
 }
 
 static bool ml_enumerate (material_t *material, void *data)
 {
     uint_fast8_t i;
     char lbl[3], el[]= "|  :";
+
+    if(material->id < 0)
+        return false;
 
     hal.stream.write("[MATERIAL:o:");
     hal.stream.write(uitoa(material->id >= PLASMA_TMP_MATERIAL_ID_START ? 0 : 2));
@@ -633,16 +688,18 @@ static bool ml_enumerate (material_t *material, void *data)
         hal.stream.write("|na:");
         hal.stream.write(material->name);
     }
-    hal.stream.write("|th:");
-    hal.stream.write(uitoa(material->thc_status));
+    if(material->param.thc_enabled) {
+        hal.stream.write("|th:");
+        hal.stream.write(uitoa(material->param.thc_enabled));
+    }
 
-    for(i = 0; i < sizeof(material->params) / sizeof(float); i++) {
-        if(!isnanf(material->params[i])) {
+    for(i = 0; i < sizeof_field(material_t, param.values) / sizeof(float); i++) {
+        if(!isnanf(material->param.values[i])) {
             strgetentry(lbl, params, i, ',');
             el[1] = lbl[0];
             el[2] = lbl[1];
             hal.stream.write(el);
-            hal.stream.write(trim_float(ftoa(material->params[i], ngc_float_decimals())));
+            hal.stream.write(trim_float(ftoa(material->param.values[i], ngc_float_decimals())));
         }
     }
     hal.stream.write("]" ASCII_EOL);
@@ -657,12 +714,12 @@ static status_code_t onGcodeComment (char *comment)
     if(strlen(comment) > 5 && comment[0] == 'o' && comment[1] == '=') {
 
         char option = comment[2];
-        material_t material = {};
+        material_t material = { .id = option == '0' ? 0 : -1 };
 
         uint_fast8_t i;
 
-        for(i = 0; i < sizeof(material.params) / sizeof(float); i++)
-            material.params[i] = NAN;
+        for(i = 0; i < sizeof_field(material_t, param.values) / sizeof(float); i++)
+            material.param.values[i] = NAN;
 
         char *param = strtok(comment + 4, ","), *eq;
 
@@ -673,37 +730,40 @@ static status_code_t onGcodeComment (char *comment)
 
             if((eq = strchr(param, '='))) {
 
-                int32_t p;
-
+                char tmp = *(++eq);
                 *eq = '\0';
 
-                switch((p = strlookup(param, params, ','))) {
+                int32_t p = strlookup(param, params, ',');
+
+                *eq = tmp;
+
+                switch(p) {
 
                     case -1:
                         status = Status_GcodeUnsupportedCommand;
                         break;
 
-                    case 12:
+                    case PLASMA_MATERIAL_NUMBER:
                         if(option != '0') {
                             uint32_t id;
-                            uint_fast8_t cc = 1;
+                            uint_fast8_t cc = 0;
                             if((status = read_uint(eq, &cc, &id)) == Status_OK)
                                 material.id = (int32_t)id;
                         }
                         break;
 
-                    case 13:
-                        strncpy(material.name, eq + 1, sizeof(material.name) - 1);
+                    case PLASMA_MATERIAL_NAME:
+                        strncpy(material.name, eq, sizeof(material.name) - 1);
                         break;
 
-                    case 14:
-                        material.thc_status = eq[1] != '0';
+                    case PLASMA_THC_ENABLE:
+                        material.param.thc_enabled = *eq != '0';
                         break;
 
                     default:
                         {
-                            uint_fast8_t cc = 1;
-                            if(!read_float(eq, &cc, &material.params[p]))
+                            uint_fast8_t cc = 0;
+                            if(!read_float(eq, &cc, &material.param.values[p]))
                                 status = Status_BadNumberFormat;
                         }
                         break;
@@ -713,20 +773,49 @@ static status_code_t onGcodeComment (char *comment)
             param = strtok(NULL, ",");
         }
 
-        if(status == Status_OK && !plasma_material_is_valid(&material))
+        if(status == Status_OK && !(option == '3' || plasma_material_is_valid(&material)))
             status = Status_GcodeValueWordMissing;
 
         if(status == Status_OK) switch(option) {
 
             case '0':
                 material.id = material_id++;
-                memcpy(&tmp_material, &material, sizeof(material_t));
-                set_job_params(&tmp_material);
+                set_job_params(&material);
+                plasma_material_add(&material, false);
                 break;
 
             case '1':
+                if(find_material(material.id))
+                    break;
+                // no break;
             case '2':
-                plasma_material_add(&material, option == '2');
+                if(plasma_material_add(&material, option == '2')) {
+                    if(material.id == job.id)
+                        set_job_params(&material);
+                    if(material_handler.save)
+                        material_handler.save();
+                }
+                break;
+
+            case '3': // delete: grblHAL specific
+                {
+                    material_t *m;
+                    if(material.id < PLASMA_TMP_MATERIAL_ID_START && (m = find_material(material.id))) {
+                        if(m == materials)
+                            materials = m->next;
+                        else {
+                            material_t *n = materials;
+                            while(n->next != m && (n = n->next));
+                            n->next = m->next;
+                        }
+                        if(job.id == m->id)
+                            set_job_params(NULL);
+                        free(m);
+                        if(material_handler.save)
+                            material_handler.save();
+                    } else
+                        status = Status_InvalidStatement;
+                }
                 break;
 
             default:
@@ -759,10 +848,8 @@ static bool moveto (float z_position)
     system_convert_array_steps_to_mpos(target.values, sys.position);
 
     target.z = z_position + gc_get_offset(Z_AXIS, false);
-    if((ok = mc_line(target.values, &plan_data))) {
-        protocol_buffer_synchronize();
+    if((ok = mc_line(target.values, &plan_data) && protocol_buffer_synchronize()))
         sync_position();
-    }
 
     return ok;
 }
@@ -775,18 +862,18 @@ static void set_target_voltage (float v)
     v_count = 0;
 }
 
-static void pause_on_error (void)
+static bool pause_on_error (void)
 {
     stateHandler = state_idle;
     system_set_exec_state_flag(EXEC_FEED_HOLD);     // Set up program pause for manual tool change
 //    system_set_exec_state_flag(EXEC_TOOL_CHANGE);   // Set up program pause for manual tool change
-    protocol_execute_realtime();                    // Execute...
+    return protocol_execute_realtime();             // Execute...
 }
 
 static void thc_start (void *data)
 {
     if(!(thc.enabled = !(job.thc_disabled || mode == Plasma_ModeArcOK)))
-        stateHandler = state_arc_monitor;
+        stateHandler = job.no_arc_monitor ? state_wait : state_arc_monitor;
 
     else {
 
@@ -797,8 +884,8 @@ static void thc_start (void *data)
             stateHandler = state_updown_vad_lock;
         else {
             pidf_reset(&pid);
-            if(!isnanf(job.cut_voltage))
-                set_target_voltage(job.cut_voltage);
+            if(!isnanf(job.param.cut_voltage))
+                set_target_voltage(job.param.cut_voltage);
             else
                 set_target_voltage(get_arc_voltage());
             stateHandler = state_pid_vad_lock;
@@ -810,7 +897,7 @@ static void thc_start (void *data)
 static void puddle_jumped (void *data)
 {
     hal.stepper.claim_motor(Z_AXIS, true);
-    st2_motor_move(z_motor, job.cut_height - job.cut_height * (job.jump_height / 100.f), settings.axis[Z_AXIS].max_rate, Stepper2_mm);
+    st2_motor_move(z_motor, job.param.cut_height - job.param.cut_height * (job.param.jump_height / 100.f), settings.axis[Z_AXIS].max_rate, Stepper2_mm);
 
     stateHandler = state_await_puddle_clear;
 }
@@ -883,8 +970,10 @@ static void state_await_idle (void)
 
 static void state_arc_monitor (void)
 {
-    if(!((thc.arc_ok = arc_ok.get_value(&arc_ok) == 1.0f) || job.arc_ok_ignore))
+    if(!((thc.arc_ok = arc_ok.get_value(&arc_ok) == 1.0f) || job.arc_ok_ignore)) {
+        spindle_set_state_(job.spindle, (spindle_state_t){0}, 0.0f); // ??
         pause_on_error();
+    }
 }
 
 static void state_updown_vad_lock (void)
@@ -1040,6 +1129,8 @@ static void reset (void)
 // Start or stop arc
 static void arcSetState (spindle_ptrs_t *spindle, spindle_state_t state, float rpm)
 {
+    bool ok;
+
     if(driver_reset == NULL) {
         spindle_set_state_(spindle, state, rpm);
         if(state.on)
@@ -1047,15 +1138,18 @@ static void arcSetState (spindle_ptrs_t *spindle, spindle_state_t state, float r
         return;
     }
 
-    if(!state.on) {
+    if(!(ok = state.on)) {
+
 
         task_delete(puddle_jumped, NULL);
         task_delete(thc_start, NULL);
 
-        if(!isnanf(job.pause_at_end))
-            delay_sec(job.pause_at_end, DelayMode_Dwell);
+        if(job.param.pause_at_end > 0.0f) {
+            stateHandler = state_wait;
+            delay_sec(job.param.pause_at_end, DelayMode_Dwell);
+        }
 
-        spindle_set_state_(spindle, state, rpm);
+        spindle_set_state_(spindle, state, 0.0f);
 
         thc.torch_on = thc.arc_ok = thc.enabled = Off;
         stateHandler = state_await_idle;
@@ -1065,10 +1159,11 @@ static void arcSetState (spindle_ptrs_t *spindle, spindle_state_t state, float r
 
         uint_fast8_t retries = plasma.arc_retries;
 
-        if(job.pierce_height != 0.0f)
-            moveto(job.pierce_height);
+        if(job.param.pierce_height != 0.0f)
+            ok = moveto(job.param.pierce_height);
 
-        do {
+        if(ok) do {
+
             spindle_set_state_(spindle, state, rpm);
             thc.torch_on = On;
             report_message("arc on", Message_Plain);
@@ -1077,34 +1172,38 @@ static void arcSetState (spindle_ptrs_t *spindle, spindle_state_t state, float r
 
                 retries = 0;
                 stateHandler = state_wait;
+                job.pierce_count++;
 
                 report_message("arc ok", Message_Plain);
-                delay_sec(job.pierce_delay, DelayMode_Dwell);
-                st2_set_position(z_motor, 0LL);
+                if((ok = delay_sec(job.param.pierce_delay, DelayMode_Dwell))) {
+                    st2_set_position(z_motor, 0LL);
 
-                if(!isnanf(job.cut_height)) {
-                    if(!isnanf(job.jump_height) && job.jump_height > 100.f) {
-                        moveto(job.cut_height * (job.jump_height / 100.f));
-                        task_add_delayed(puddle_jumped, NULL, (uint32_t)ceilf(1000.0f * job.jump_delay));
-                        return;
-                    } else
-                        moveto(job.cut_height);
+                    if(!isnanf(job.param.cut_height)) {
+                        if(!isnanf(job.param.jump_height) && job.param.jump_height > 100.f) {
+                            if(moveto(job.param.cut_height * (job.param.jump_height / 100.f)))
+                                task_add_delayed(puddle_jumped, NULL, (uint32_t)ceilf(1000.0f * job.param.jump_delay));
+                            return;
+                        } else
+                            ok = moveto(job.param.cut_height);
+                    }
+                    if(ok) {
+                        hal.stepper.claim_motor(Z_AXIS, true);
+                        task_add_delayed(thc_start, NULL, (uint32_t)ceilf(1000.0f * plasma.thc_delay));
+                    }
                 }
-                hal.stepper.claim_motor(Z_AXIS, true);
-                task_add_delayed(thc_start, NULL, (uint32_t)ceilf(1000.0f * plasma.thc_delay));
 
             } else if(!(--retries)) {
                 thc.torch_on = Off;
                 report_message("arc failed", Message_Warning);
                 spindle_set_state_(spindle, (spindle_state_t){0}, 0.0f);
-                pause_on_error(); // output message and enter similar state as tool change state (allow jogging before resume)
+                ok = pause_on_error(); // output message and enter similar state as tool change state (allow jogging before resume)
             } else {
                 thc.torch_on = Off;
                 report_message("arc delay", Message_Plain);
                 spindle_set_state_(spindle, (spindle_state_t){0}, 0.0f);
-                delay_sec(plasma.arc_retry_delay, DelayMode_Dwell);
+                ok = delay_sec(plasma.arc_retry_delay, DelayMode_Dwell);
             }
-        } while(retries);
+        } while(ok && retries);
     }
 }
 
@@ -1175,6 +1274,15 @@ static inline char *signals_tostring (char *buf, thc_signals_t signals)
 }
 
 
+static void onProgramCompleted (program_flow_t program_flow, bool check_mode)
+{
+    job.pierce_total = job.pierce_count;
+    job.pierce_count = 0;
+
+    if(on_program_completed)
+        on_program_completed(program_flow, check_mode);
+}
+
 static void onRealtimeReport (stream_write_ptr stream_write, report_tracking_flags_t report)
 {
     static char buf[24];
@@ -1192,13 +1300,16 @@ static void onRealtimeReport (stream_write_ptr stream_write, report_tracking_fla
 
 static void onSpindleSelected (spindle_ptrs_t *spindle)
 {
-    spindle_set_state_ = spindle->set_state;
+    job.spindle = spindle;
 
-    spindle->set_state = arcSetState;
-    // TODO: only change caps if PWM spindle active?
-    spindle->cap.at_speed = Off;
-//??    spindle->cap.laser = Off;
-    spindle->cap.torch = On;
+    if(spindle->set_state != arcSetState) {
+        spindle_set_state_ = spindle->set_state;
+        spindle->set_state = arcSetState;
+        // TODO: only change caps if PWM spindle active?
+        spindle->cap.at_speed = Off;
+    //??    spindle->cap.laser = Off;
+        spindle->cap.torch = On;
+    }
 
     if(on_spindle_selected)
         on_spindle_selected(spindle);
@@ -1218,6 +1329,9 @@ static void plasma_setup (settings_t *settings, settings_changed_flags_t changed
 
         on_realtime_report = grbl.on_realtime_report;
         grbl.on_realtime_report = onRealtimeReport;
+
+        on_program_completed = grbl.on_program_completed;
+        grbl.on_program_completed = onProgramCompleted;
 
         if(st2_motor_poll(z_motor)) {
             on_execute_realtime = grbl.on_execute_realtime;
@@ -1346,7 +1460,7 @@ PROGMEM static const setting_detail_t plasma_settings[] = {
     { Setting_Arc_OkPort, Group_AuxPorts, "Arc ok port", NULL, Format_Decimal, "-#0", "-1", d_in.port_maxs, Setting_NonCoreFn, set_port, get_port, NULL, { .reboot_required = On } },
     { Setting_THC_CutterDownPort, Group_AuxPorts, "Cutter down port", NULL, Format_Decimal, "-#0", "-1", d_in.port_maxs, Setting_NonCoreFn, set_port, get_port, is_setting_available, { .reboot_required = On } },
     { Setting_THC_CutterUpPort, Group_AuxPorts, "Cutter up port", NULL, Format_Decimal, "-#0", "-1", d_in.port_maxs, Setting_NonCoreFn, set_port, get_port, is_setting_available, { .reboot_required = On } },
-    { Setting_THC_Options, Group_Plasma, "Plasma options", NULL, Format_Bitfield, "Virtual ports,Sync Z position", NULL, NULL, Setting_NonCore, &plasma.option.flags, NULL, NULL, { .reboot_required = On } },
+    { Setting_THC_Options, Group_Plasma, "Plasma options", NULL, Format_Bitfield, "Virtual ports,Sync Z position,N/A,Push report; material selected,grblHAL virtual parameters,No arc monitoring", NULL, NULL, Setting_NonCore, &plasma.option.flags, NULL, NULL, { .reboot_required = On } },
     { Setting_THC_FeedFactor, Group_Plasma, "Plasma Z feed factor", "percent", Format_Int8, "##0", "1", "100", Setting_NonCore, &plasma.feed_factor, NULL, is_setting_available },
 };
 
@@ -1455,7 +1569,7 @@ static void plasma_settings_load (void)
 
         uint8_t port;
 
-        if((port = plasma.port_arc_voltage) != IOPORT_UNASSIGNED) {
+        if((port = plasma.port_arc_voltage) != IOPORT_UNASSIGNED && a_in.n_ports) {
 
             xbar_t *p;
 
@@ -1494,6 +1608,11 @@ static void plasma_settings_load (void)
 
         if(plasma.option.virtual_ports)
             task_run_on_startup(add_virtual_ports, NULL);
+
+        if(plasma.option.extra_params) {
+            ngc_virtual_ro_param_add("_plasma_feed-rate", _cut_feed_rate);
+            ngc_virtual_ro_param_add("_plasma_kerf-width", _kerf_width);
+        }
     } else
         task_run_on_startup(report_warning, "Plasma mode failed to initialize!");
 }
@@ -1505,7 +1624,19 @@ static void plasma_settings_changed (settings_t *settings, settings_changed_flag
     pidf_init(&pid, &plasma.pid);
 }
 
-static status_code_t matlist (sys_state_t state, char *args)
+static status_code_t load_materials (sys_state_t state, char *args)
+{
+    status_code_t status = Status_OK;
+
+    if(material_handler.load == NULL)
+        plasma_materials_clear();
+    else if(!material_handler.load())
+        status = Status_FileReadError;
+
+    return status;
+}
+
+static status_code_t output_materials (sys_state_t state, char *args)
 {
     plasma_enumerate_materials(ml_enumerate, NULL);
 
@@ -1532,7 +1663,7 @@ static void onReportOptions (bool newopt)
         *s1++ = ')';
         *s1 = '\0';
 
-        report_plugin(buf, "0.25");
+        report_plugin(buf, "0.27");
 
     } else if(mode != Plasma_ModeOff)
         hal.stream.write(",THC");
@@ -1554,7 +1685,8 @@ void plasma_init (void)
     };
 
     static const sys_command_t thc_command_list[] = {
-        {"EM", matlist, { .allow_blocking = On, .noargs = On }, { .str = "outputs plasma materials list" } }
+        { "MLOAD", load_materials, {}, { .str = "(re)load plasma materials list" } },
+        { "EM", output_materials, { .allow_blocking = On, .noargs = On }, { .str = "outputs plasma materials list" } }
     };
 
     static sys_commands_t thc_commands = {
@@ -1603,8 +1735,17 @@ void plasma_init (void)
             setting_remove_elements(Setting_THC_Mode, 0b1011, true);
 
         // Load materials
-        sheetcam_init();
         linuxcnc_init();
+        sheetcam_init();
+
+        ngc_virtual_ro_param_add("_hal[plasmac.cut-feed-rate]", _cut_feed_rate);
+        ngc_virtual_ro_param_add("_hal[plasmac_run.kerf-width-f]", _kerf_width);
+
+//        <h_diameter>
+//        <h_velocity>
+//        <holes>  0 - 4
+//        <oclength>
+
 
     } else
         task_run_on_startup(report_warning, "Plasma mode failed to initialize!");

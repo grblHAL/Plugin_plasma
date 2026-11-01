@@ -28,7 +28,7 @@
 #include <math.h>
 #include <string.h>
 
-#include "../spindle/modbus_rtu.h"
+#include "grbl/modbus_rtu.h"
 
 static uint32_t modbus_address = 1;
 
