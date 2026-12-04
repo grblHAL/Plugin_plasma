@@ -1140,7 +1140,6 @@ static void arcSetState (spindle_ptrs_t *spindle, spindle_state_t state, float r
 
     if(!(ok = state.on)) {
 
-
         task_delete(puddle_jumped, NULL);
         task_delete(thc_start, NULL);
 
@@ -1685,7 +1684,7 @@ void plasma_init (void)
     };
 
     static const sys_command_t thc_command_list[] = {
-        { "MLOAD", load_materials, {}, { .str = "(re)load plasma materials list" } },
+        { "MLOAD", load_materials, { .noargs = On, }, { .str = "(re)load plasma materials list" } },
         { "EM", output_materials, { .allow_blocking = On, .noargs = On }, { .str = "outputs plasma materials list" } }
     };
 
