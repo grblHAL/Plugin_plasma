@@ -499,14 +499,16 @@ static float _kerf_width (void)
 
 static void report_material_selected (material_t *material)
 {
-    if(plasma.option.push_report) {
-        hal.stream.write(material ? "[MSEL:" : "[MSEL:-");
-        hal.stream.write(uitoa(material ? material->id : 1));
-        hal.stream.write("|");
-        hal.stream.write(material ? (*material->name ? material->name : "No name") : "Default parameters");
-        hal.stream.write("]" ASCII_EOL);
-    } else
-        report_message(material ? (*material->name ? material->name : "No name") : "Default parameters", Message_Info);
+    if(sys.driver_started && hal.stream.is_connected()) {
+		if(plasma.option.push_report) {
+			hal.stream.write(material ? "[MSEL:" : "[MSEL:-");
+			hal.stream.write(uitoa(material ? material->id : 1));
+			hal.stream.write("|");
+			hal.stream.write(material ? (*material->name ? material->name : "No name") : "Default parameters");
+			hal.stream.write("]" ASCII_EOL);
+		} else
+			report_message(material ? (*material->name ? material->name : "No name") : "Default parameters", Message_Info);
+    }
 }
 
 static void set_job_params (material_t *material)
@@ -1662,7 +1664,7 @@ static void onReportOptions (bool newopt)
         *s1++ = ')';
         *s1 = '\0';
 
-        report_plugin(buf, "0.27");
+        report_plugin(buf, "0.28");
 
     } else if(mode != Plasma_ModeOff)
         hal.stream.write(",THC");
